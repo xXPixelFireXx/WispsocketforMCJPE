@@ -265,4 +265,147 @@ function attachJavaClient(session, sendBinary, { host, port, username, authMode 
     sendBinary(encodeConnectionStatus(2, msg));
   });
 
-  client.on('error',
+  client.on('error', (err) => {
+    const msg = err && err.message ? err.message : 'Unknown MC client error';
+    console.error('[MC] Client error:', msg);
+    sendBinary(encodeConnectionStatus(2, msg));
+  });
+}
+
+function handleClientPacket(session, sendBinary, pkt) {
+  switch (pkt.type) {
+    case 'CONNECT_JAVA_SERVER':
+      attachJavaClient(session, sendBinary, pkt);
+      break;
+
+    case 'PLAYER_MOVE_LOOK':
+      session.player.x = pkt.x;
+      session.player.y = pkt.y;
+      session.player.z = pkt.z;
+      session.player.yaw = pkt.yaw;
+      session.player.pitch = pkt.pitch;
+      if (session.mcClient) {
+        try {
+          session.mcClient.write('position_look', {
+            x: pkt.x,
+            y: pkt.y,
+            z: pkt.z,
+            yaw: pkt.yaw,
+            pitch: pkt.pitch,
+            onGround: Boolean(pkt.flags & 0x01),
+          });
+        } catch (_) {}
+      }
+      break;
+
+    case 'SELECT_HOTBAR':
+      session.selectedHotbar = Math.max(0, Math.min(8, pkt.slot));
+      if (session.mcClient) {
+        try {
+          session.mcClient.write('held_item_slot', { slotId: session.selectedHotbar });
+        } catch (_) {}
+      }
+      break;
+
+    case 'INVENTORY_SWAP': {
+      const a = Math.max(0, Math.min(35, pkt.fromSlot));
+      const b = Math.max(0, Math.min(35, pkt.toSlot));
+      const tmp = session.inventory[a];
+      session.inventory[a] = session.inventory[b];
+      session.inventory[b] = tmp;
+      sendBinary(encodeInventoryFullSync(session.inventory));
+      break;
+    }
+
+    case 'CHAT_SEND':
+      if (session.mcClient && pkt.message) {
+        try {
+          session.mcClient.write('chat_message', {
+            message: pkt.message.slice(0, 256),
+            timestamp: BigInt(Date.now()),
+            salt: 0n,
+            offset: 0,
+            acknowledged: Buffer.alloc(3),
+          });
+        } catch (_) {}
+      }
+      break;
+
+    case 'BLOCK_ACTION':
+      if (session.mcClient) {
+        try {
+          if (pkt.action === 2) {
+            session.mcClient.write('block_place', {
+              location: { x: pkt.x, y: pkt.y, z: pkt.z },
+              direction: pkt.face,
+              hand: 0,
+              cursorX: 0.5,
+              cursorY: 0.5,
+              cursorZ: 0.5,
+              insideBlock: false,
+            });
+          } else {
+            session.mcClient.write('block_dig', {
+              status: pkt.action === 0 ? 0 : 2,
+              location: { x: pkt.x, y: pkt.y, z: pkt.z },
+              face: pkt.face,
+              sequence: 0,
+            });
+          }
+        } catch (_) {}
+      }
+      break;
+  }
+}
+
+bridgeWss.on('connection', (ws) => {
+  const session = createSessionState();
+
+  const sendBinary = (buf) => {
+    if (ws.readyState === ws.OPEN) {
+      ws.send(buf, { binary: true });
+    }
+  };
+
+  session.tickTimer = setInterval(() => {
+    if (ws.readyState !== ws.OPEN) return;
+    const p = session.player;
+    sendBinary(encodePlayerPosSync(p.x, p.y, p.z, p.yaw, p.pitch, p.health, p.food));
+    if (session.entities.size > 0) {
+      sendBinary(encodeEntityBatchSync(Array.from(session.entities.values())));
+    }
+  }, 100);
+
+  session.chunkTimer = setInterval(() => {
+    if (ws.readyState !== ws.OPEN) return;
+    sendBinary(buildCompactSlice(session));
+  }, 1500);
+
+  ws.on('message', (data) => {
+    const incoming = Buffer.isBuffer(data) ? data : Buffer.from(data);
+    session.rxBuf = Buffer.concat([session.rxBuf, incoming]);
+    const { frames, remainder } = extractFrames(session.rxBuf);
+    session.rxBuf = remainder;
+
+    for (const frame of frames) {
+      const decoded = decodeClientPacket(frame.packetId, frame.payload);
+      if (decoded) {
+        handleClientPacket(session, sendBinary, decoded);
+      }
+    }
+  });
+
+  ws.on('close', () => {
+    clearInterval(session.tickTimer);
+    clearInterval(session.chunkTimer);
+    if (session.mcClient) {
+      try {
+        session.mcClient.end();
+      } catch (_) {}
+    }
+  });
+});
+
+httpServer.listen(PORT, '0.0.0.0', () => {
+  console.log(`JPE Server is online on port ${PORT}`);
+});
