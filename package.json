@@ -7,7 +7,7 @@
     "start": "node src/server.js"
   },
   "dependencies": {
-    "@mercuryworkshop/wisp-js": "^1.1.0",
+    "@mercuryworkshop/wisp-js": "^0.5.3",
     "minecraft-protocol": "^1.54.0",
     "ws": "^8.18.0"
   }
