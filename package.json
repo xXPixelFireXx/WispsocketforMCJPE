@@ -1,0 +1,14 @@
+{
+  "name": "jpe-render-server",
+  "version": "1.0.0",
+  "description": "JPE lightweight render & protocol bridge server for Android 2.3.3 thin client",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js"
+  },
+  "dependencies": {
+    "@mercuryworkshop/wisp-js": "^1.1.0",
+    "minecraft-protocol": "^1.54.0",
+    "ws": "^8.18.0"
+  }
+}
