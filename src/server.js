@@ -59,8 +59,10 @@ const httpServer = http.createServer((req, res) => {
 const bridgeWss = new WebSocketServer({ noServer: true });
 
 httpServer.on('upgrade', (req, socket, head) => {
+  console.log('[WS] Upgrade request for:', req.url);
   if (req.url && req.url.startsWith('/bridge')) {
     bridgeWss.handleUpgrade(req, socket, head, (ws) => {
+      console.log('[WS] /bridge connected');
       bridgeWss.emit('connection', ws, req);
     });
     return;
@@ -69,6 +71,7 @@ httpServer.on('upgrade', (req, socket, head) => {
   if (wispServer && typeof wispServer.routeRequest === 'function') {
     wispServer.routeRequest(req, socket, head);
   } else {
+    console.warn('[WISP] No routeRequest handler available');
     socket.destroy();
   }
 });
@@ -273,6 +276,7 @@ function attachJavaClient(session, sendBinary, { host, port, username, authMode 
 }
 
 function handleClientPacket(session, sendBinary, pkt) {
+  console.log('[PKT] Decoded client packet:', pkt.type);
   switch (pkt.type) {
     case 'CONNECT_JAVA_SERVER':
       attachJavaClient(session, sendBinary, pkt);
@@ -391,11 +395,14 @@ bridgeWss.on('connection', (ws) => {
       const decoded = decodeClientPacket(frame.packetId, frame.payload);
       if (decoded) {
         handleClientPacket(session, sendBinary, decoded);
+      } else {
+        console.warn('[PKT] Unknown or incomplete packetId:', frame.packetId, 'len:', frame.payload.length);
       }
     }
   });
 
-  ws.on('close', () => {
+  ws.on('close', (code) => {
+    console.log('[WS] /bridge closed with code:', code);
     clearInterval(session.tickTimer);
     clearInterval(session.chunkTimer);
     if (session.mcClient) {
