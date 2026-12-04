@@ -1,3 +1,122 @@
+const http = require('node:http');
+const fs = require('node:fs');
+const path = require('node:path');
+const { WebSocketServer } = require('ws');
+const mc = require('minecraft-protocol');
+const wispPkg = require('@mercuryworkshop/wisp-js');
+const {
+  extractFrames,
+  decodeClientPacket,
+  encodeConnectionStatus,
+  encodeChatReceive,
+  encodePlayerPosSync,
+  encodeChunkSliceSync,
+  encodeEntityBatchSync,
+  encodeInventoryFullSync,
+} = require('./protocol');
+const { BLOCK_ID, MOB_ID, mapMobNameToId, mapItemNameToId } = require('./registry');
+
+process.on('uncaughtException', (err) => {
+  console.error('[FATAL] Uncaught exception:', err && err.stack ? err.stack : err);
+});
+
+process.on('unhandledRejection', (reason) => {
+  console.error('[FATAL] Unhandled rejection:', reason);
+});
+
+const PORT = Number(process.env.PORT || 3000);
+const PUBLIC_DIR = path.join(__dirname, '..', 'public');
+const INDEX_HTML = path.join(PUBLIC_DIR, 'index.html');
+
+const wispServer = wispPkg && (wispPkg.server || wispPkg.default || wispPkg);
+try {
+  if (wispServer && wispServer.options) {
+    if ('allow_tcp_streams' in wispServer.options) wispServer.options.allow_tcp_streams = true;
+    if ('allow_udp_streams' in wispServer.options) wispServer.options.allow_udp_streams = false;
+  }
+} catch (err) {
+  console.warn('[WISP] Could not set options:', err && err.message ? err.message : err);
+}
+
+const httpServer = http.createServer((req, res) => {
+  if (req.url === '/' || req.url === '/index.html') {
+    fs.readFile(INDEX_HTML, (err, data) => {
+      if (err) {
+        res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('JPE Server is online');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(data);
+    });
+    return;
+  }
+
+  res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+  res.end('Not found');
+});
+
+const bridgeWss = new WebSocketServer({ noServer: true });
+
+httpServer.on('upgrade', (req, socket, head) => {
+  if (req.url && req.url.startsWith('/bridge')) {
+    bridgeWss.handleUpgrade(req, socket, head, (ws) => {
+      bridgeWss.emit('connection', ws, req);
+    });
+    return;
+  }
+
+  if (wispServer && typeof wispServer.routeRequest === 'function') {
+    wispServer.routeRequest(req, socket, head);
+  } else {
+    socket.destroy();
+  }
+});
+
+function createSessionState() {
+  return {
+    mcClient: null,
+    rxBuf: Buffer.alloc(0),
+    playerEntityId: null,
+    player: { x: 0, y: 64, z: 0, yaw: 0, pitch: 0, health: 20, food: 20 },
+    entities: new Map(),
+    inventory: Array.from({ length: 36 }, () => ({ itemRegistryId: 0, count: 0, damageOrState: 0 })),
+    selectedHotbar: 0,
+    tickTimer: null,
+    chunkTimer: null,
+  };
+}
+
+function buildCompactSlice(session) {
+  const radiusChunks = 2;
+  const spanChunks = radiusChunks * 2 + 1;
+  const centerChunkX = Math.floor(session.player.x / 16);
+  const centerChunkZ = Math.floor(session.player.z / 16);
+  const minY = Math.max(-64, Math.floor(session.player.y) - 8);
+  const height = 16;
+
+  const worldWidth = spanChunks * 16;
+  const blocks = new Uint16Array(worldWidth * worldWidth * height);
+
+  for (let x = 0; x < worldWidth; x++) {
+    for (let z = 0; z < worldWidth; z++) {
+      for (let dy = 0; dy < height; dy++) {
+        const worldY = minY + dy;
+        const idx = (dy * worldWidth * worldWidth) + (z * worldWidth) + x;
+        if (worldY < 60) {
+          blocks[idx] = BLOCK_ID.STONE;
+        } else if (worldY === 60) {
+          blocks[idx] = BLOCK_ID.GRASS_BLOCK;
+        } else {
+          blocks[idx] = BLOCK_ID.AIR;
+        }
+      }
+    }
+  }
+
+  return encodeChunkSliceSync(centerChunkX, centerChunkZ, radiusChunks, minY, height, blocks);
+}
+
 function attachJavaClient(session, sendBinary, { host, port, username, authMode }) {
   if (session.mcClient) {
     try {
@@ -146,9 +265,4 @@ function attachJavaClient(session, sendBinary, { host, port, username, authMode 
     sendBinary(encodeConnectionStatus(2, msg));
   });
 
-  client.on('error', (err) => {
-    const msg = err && err.message ? err.message : 'Unknown MC client error';
-    console.error('[MC] Client error:', msg);
-    sendBinary(encodeConnectionStatus(2, msg));
-  });
-}
+  client.on('error',
